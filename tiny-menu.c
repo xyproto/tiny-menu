@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <glib.h>
 #include <linux/input-event-codes.h>
+#include <limits.h>
 #include <locale.h>
 #include <math.h>
 #include <pango/pangocairo.h>
@@ -17,6 +18,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
@@ -66,7 +68,7 @@ typedef struct {
 } Ustr;
 
 typedef struct {
-	char *id, *file, *name, *cname, *comment, *exec, *icon, *path;
+	char *id, *file, *name, *cname, *comment, *exec, *icon, *path, *gen, *kw;
 	Ustr uname, uid, ugen, ukw;
 	char *sortkey;
 	int terminal, cat, fav, favpos, index, score, nhl;
@@ -370,76 +372,202 @@ static void add_item(Item *it)
 	items[nitems++] = it;
 }
 
-static void load_desktop(const char *file, const char *id, char **desks)
+enum { K_TYPE, K_NAME, K_GENERIC, K_COMMENT, K_KEYWORDS, K_EXEC, K_TRYEXEC, K_ICON, K_PATH, K_TERMINAL, K_NODISPLAY, K_HIDDEN, K_ONLY, K_NOT, K_CATS, NKEYS };
+
+static const char *const keynames[NKEYS] = {
+	"Type", "Name", "GenericName", "Comment", "Keywords", "Exec", "TryExec", "Icon", "Path",
+	"Terminal", "NoDisplay", "Hidden", "OnlyShowIn", "NotShowIn", "Categories",
+};
+
+static const char *const *langs;
+
+static int lang_rank(const char *l, size_t n)
 {
-	GKeyFile *kf = g_key_file_new();
-	const char *g = "Desktop Entry";
-	if (!g_key_file_load_from_file(kf, file, G_KEY_FILE_NONE, NULL))
-		goto out;
-	char *type = g_key_file_get_string(kf, g, "Type", NULL);
-	int app = type && !strcmp(type, "Application");
-	g_free(type);
-	if (!app || g_key_file_get_boolean(kf, g, "NoDisplay", NULL) || g_key_file_get_boolean(kf, g, "Hidden", NULL))
-		goto out;
-	char **only = g_key_file_get_string_list(kf, g, "OnlyShowIn", NULL, NULL);
-	char **not = g_key_file_get_string_list(kf, g, "NotShowIn", NULL, NULL);
-	int hide = (only && !desktop_match(only, desks)) || desktop_match(not, desks);
-	g_strfreev(only);
-	g_strfreev(not);
-	if (hide)
-		goto out;
-	char *tryexec = g_key_file_get_string(kf, g, "TryExec", NULL);
-	hide = tryexec && *tryexec && !in_path(tryexec);
-	g_free(tryexec);
-	char *rawexec = g_key_file_get_value(kf, g, "Exec", NULL);
-	char *name = g_key_file_get_locale_string(kf, g, "Name", NULL, NULL);
-	if (hide || !rawexec || !name) {
-		g_free(rawexec);
-		g_free(name);
-		goto out;
-	}
+	for (int i = 0; langs[i]; i++)
+		if (strlen(langs[i]) == n && !memcmp(langs[i], l, n))
+			return i;
+	return -1;
+}
+
+static int istrue(const char *v)
+{
+	return v && !strcmp(v, "true");
+}
+
+static int listed(const char *list, char **desks)
+{
+	if (!list)
+		return 0;
+	char **l = g_strsplit(list, ";", -1);
+	int r = desktop_match(l, desks);
+	g_strfreev(l);
+	return r;
+}
+
+static void new_item(char *id, char *file, char *name, char *cname, char *exec, char *comment, char *icon, char *path, char *gen, char *kw, int terminal, int c)
+{
 	Item *it = g_new0(Item, 1);
-	it->id = g_strdup(id);
-	it->file = g_strdup(file);
+	it->id = id;
+	it->file = file;
 	it->name = name;
-	it->cname = g_key_file_get_string(kf, g, "Name", NULL);
-	it->exec = unescape(rawexec);
-	g_free(rawexec);
-	it->comment = g_key_file_get_locale_string(kf, g, "Comment", NULL, NULL);
-	it->icon = g_key_file_get_string(kf, g, "Icon", NULL);
-	it->path = g_key_file_get_string(kf, g, "Path", NULL);
-	it->terminal = g_key_file_get_boolean(kf, g, "Terminal", NULL);
-	char *gen = g_key_file_get_locale_string(kf, g, "GenericName", NULL, NULL);
-	char *kw = g_key_file_get_locale_string(kf, g, "Keywords", NULL, NULL);
-	char **catl = g_key_file_get_string_list(kf, g, "Categories", NULL, NULL);
-	it->cat = CAT_OTHER;
-	for (size_t m = 0; m < G_N_ELEMENTS(catmap) && it->cat == CAT_OTHER; m++)
-		for (int i = 0; catl && catl[i]; i++)
-			if (!strcmp(catl[i], catmap[m].xdg)) {
-				it->cat = catmap[m].cat;
-				break;
-			}
-	g_strfreev(catl);
+	it->cname = cname;
+	it->exec = exec;
+	it->comment = comment;
+	it->icon = icon;
+	it->path = path;
+	it->gen = gen;
+	it->kw = kw;
+	it->terminal = terminal;
+	it->cat = c >= CAT_ACC && c < NCAT ? c : CAT_OTHER;
 	char *base = g_strdup(id);
 	if (g_str_has_suffix(base, ".desktop"))
 		base[strlen(base) - 8] = 0;
-	it->uname = ustr(it->name);
+	it->uname = ustr(name);
 	it->uid = ustr(base);
 	it->ugen = ustr(gen);
 	it->ukw = ustr(kw);
-	char *fold = g_utf8_casefold(it->name, -1);
+	char *fold = g_utf8_casefold(name, -1);
 	it->sortkey = g_utf8_collate_key(fold, -1);
 	g_free(fold);
 	g_free(base);
-	g_free(gen);
-	g_free(kw);
 	add_item(it);
+}
+
+static void load_desktop(const char *file, const char *id, char **desks)
+{
+	char *data;
+	gsize len;
+	if (!g_file_get_contents(file, &data, &len, NULL))
+		return;
+	const char *v[NKEYS] = {0};
+	size_t vl[NKEYS] = {0};
+	int rank[NKEYS];
+	for (int k = 0; k < NKEYS; k++)
+		rank[k] = INT_MAX;
+	int in = 0;
+	for (char *p = data, *end = data + len; p < end;) {
+		char *nl = memchr(p, '\n', end - p);
+		char *e = nl ? nl : end;
+		char *line = p;
+		p = nl ? nl + 1 : end;
+		while (line < e && (*line == ' ' || *line == '\t'))
+			line++;
+		if (line == e || *line == '#')
+			continue;
+		if (*line == '[') {
+			if (in)
+				break;
+			in = e - line >= 15 && !memcmp(line, "[Desktop Entry]", 15);
+			continue;
+		}
+		if (!in)
+			continue;
+		char *eq = memchr(line, '=', e - line);
+		if (!eq)
+			continue;
+		char *ke = eq;
+		while (ke > line && (ke[-1] == ' ' || ke[-1] == '\t'))
+			ke--;
+		char *lb = memchr(line, '[', ke - line);
+		size_t kn = (lb ? lb : ke) - line;
+		int k = 0;
+		while (k < NKEYS && (strlen(keynames[k]) != kn || memcmp(keynames[k], line, kn)))
+			k++;
+		if (k == NKEYS)
+			continue;
+		int r = INT_MAX - 1;
+		if (lb) {
+			if (ke[-1] != ']')
+				continue;
+			r = lang_rank(lb + 1, ke - 1 - lb - 1);
+			if (r < 0)
+				continue;
+		}
+		if (r >= rank[k])
+			continue;
+		char *val = eq + 1;
+		while (val < e && (*val == ' ' || *val == '\t'))
+			val++;
+		char *ve = e;
+		if (ve > val && ve[-1] == '\r')
+			ve--;
+		rank[k] = r;
+		v[k] = val;
+		vl[k] = ve - val;
+	}
+	char *s[NKEYS] = {0};
+	for (int k = 0; k < NKEYS; k++)
+		if (v[k]) {
+			char *raw = g_strndup(v[k], vl[k]);
+			s[k] = unescape(raw);
+			g_free(raw);
+		}
+	g_free(data);
+	char *cname = NULL;
+	if (rank[K_NAME] != INT_MAX - 1 && s[K_NAME]) {
+		cname = s[K_NAME];
+		s[K_NAME] = NULL;
+	}
+	int ok = s[K_TYPE] && !strcmp(s[K_TYPE], "Application") && s[K_NAME] && s[K_EXEC] && !istrue(s[K_NODISPLAY]) && !istrue(s[K_HIDDEN]);
+	ok = ok && !(s[K_ONLY] && !listed(s[K_ONLY], desks)) && !listed(s[K_NOT], desks);
+	ok = ok && !(s[K_TRYEXEC] && *s[K_TRYEXEC] && !in_path(s[K_TRYEXEC]));
+	if (!ok)
+		goto out;
+	int c = CAT_OTHER;
+	if (s[K_CATS]) {
+		char **catl = g_strsplit(s[K_CATS], ";", -1);
+		for (size_t m = 0; m < G_N_ELEMENTS(catmap) && c == CAT_OTHER; m++)
+			for (int i = 0; catl[i]; i++)
+				if (!strcmp(catl[i], catmap[m].xdg)) {
+					c = catmap[m].cat;
+					break;
+				}
+		g_strfreev(catl);
+	}
+	new_item(g_strdup(id), g_strdup(file), s[K_NAME], cname, s[K_EXEC], s[K_COMMENT], s[K_ICON], s[K_PATH], s[K_GENERIC], s[K_KEYWORDS], istrue(s[K_TERMINAL]), c);
+	s[K_NAME] = s[K_EXEC] = s[K_COMMENT] = s[K_ICON] = s[K_PATH] = s[K_GENERIC] = s[K_KEYWORDS] = NULL;
+	cname = NULL;
 out:
-	g_key_file_free(kf);
+	g_free(cname);
+	for (int k = 0; k < NKEYS; k++)
+		g_free(s[k]);
+}
+
+static GString *appsig;
+static long long cacheage = -1;
+
+static void sig_dir(GString *g, const char *path)
+{
+	struct stat st;
+	long long sec = 0, ns = 0;
+	if (stat(path, &st) == 0) {
+		sec = st.st_mtim.tv_sec;
+		ns = st.st_mtim.tv_nsec;
+	}
+	g_string_append_printf(g, "%s\x1f%lld.%09lld\x1e", path, sec, ns);
+}
+
+static int sig_valid(const char *p, const char *end)
+{
+	GString *g = g_string_new(NULL);
+	const char *start = p;
+	while (p < end) {
+		const char *us = memchr(p, 0x1f, end - p), *rs = us ? memchr(us, 0x1e, end - us) : NULL;
+		if (!rs)
+			break;
+		char *path = g_strndup(p, us - p);
+		sig_dir(g, path);
+		g_free(path);
+		p = rs + 1;
+	}
+	int ok = p == end && g->len == (gsize)(end - start) && !memcmp(g->str, start, g->len);
+	g_string_free(g, TRUE);
+	return ok;
 }
 
 static void scan_apps(const char *dir, const char *prefix, GHashTable *seen, char **desks)
 {
+	sig_dir(appsig, dir);
 	DIR *d = opendir(dir);
 	if (!d)
 		return;
@@ -549,11 +677,89 @@ static void save_favs(void)
 	save_file(statefile("XDG_CONFIG_HOME", ".config", "favourites"), s);
 }
 
-static void load_apps(void)
+static char *apps_meta(char **dirs, const char *cd)
 {
-	char **dirs = datadirs();
-	const char *cd = getenv("XDG_CURRENT_DESKTOP");
-	char **desks = g_strsplit(cd ? cd : "", ":", -1);
+	GString *g = g_string_new("tiny-menu apps 1\x1f");
+	for (int i = 0; langs[i]; i++)
+		g_string_append_printf(g, "%s:", langs[i]);
+	g_string_append_printf(g, "\x1f%s\x1f%s\x1f", cd ? cd : "", getenv("PATH") ? getenv("PATH") : "");
+	for (int i = 0; dirs[i]; i++)
+		g_string_append_printf(g, "%s:", dirs[i]);
+	g_string_append_c(g, 0x1e);
+	return g_string_free(g, FALSE);
+}
+
+static int read_apps_cache(const char *meta)
+{
+	char *f = statefile("XDG_CACHE_HOME", ".cache", "apps");
+	char *data;
+	gsize len;
+	struct stat st;
+	int ok = g_file_get_contents(f, &data, &len, NULL) && stat(f, &st) == 0;
+	g_free(f);
+	if (!ok)
+		return 0;
+	size_t ml = strlen(meta);
+	char *z = memchr(data, 0, len);
+	if (!z || len < ml || memcmp(data, meta, ml) || !sig_valid(data + ml, z)) {
+		g_free(data);
+		return 0;
+	}
+	cacheage = time(NULL) - st.st_mtime;
+	char *end = data + len;
+	for (char *p = z + 1; p < end;) {
+		char *rs = memchr(p, 0x1e, end - p);
+		if (!rs)
+			break;
+		*rs = 0;
+		char **f = g_strsplit(p, "\x1f", 13);
+		if (g_strv_length(f) == 12 && *f[0] && *f[2] && *f[4]) {
+			char *v[10];
+			for (int k = 0; k < 10; k++) {
+				v[k] = *f[k] ? f[k] : NULL;
+				if (!v[k])
+					g_free(f[k]);
+			}
+			new_item(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], atoi(f[10]), atoi(f[11]));
+			g_free(f[10]);
+			g_free(f[11]);
+			g_free(f);
+		} else
+			g_strfreev(f);
+		p = rs + 1;
+	}
+	g_free(data);
+	return nitems > 0;
+}
+
+static void write_apps_cache(const char *meta)
+{
+	GString *g = g_string_new(meta);
+	g_string_append_len(g, appsig->str, appsig->len);
+	g_string_append_c(g, 0);
+	for (int i = 0; i < nitems; i++) {
+		Item *it = items[i];
+		const char *v[10] = {it->id, it->file, it->name, it->cname, it->exec, it->comment, it->icon, it->path, it->gen, it->kw};
+		for (int k = 0; k < 10; k++) {
+			for (const char *c = v[k] ? v[k] : ""; *c; c++)
+				if (*c != 0x1e && *c != 0x1f)
+					g_string_append_c(g, *c);
+			g_string_append_c(g, 0x1f);
+		}
+		g_string_append_printf(g, "%d\x1f%d\x1e", it->terminal, it->cat);
+	}
+	char *f = statefile("XDG_CACHE_HOME", ".cache", "apps");
+	char *dir = g_path_get_dirname(f);
+	g_mkdir_with_parents(dir, 0755);
+	g_file_set_contents(f, g->str, g->len, NULL);
+	g_free(dir);
+	g_free(f);
+	g_string_free(g, TRUE);
+}
+
+static void scan_all(char **dirs, char **desks)
+{
+	appsig = g_string_new(NULL);
 	GHashTable *seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	for (int i = 0; dirs[i]; i++) {
 		if (!*dirs[i])
@@ -563,9 +769,48 @@ static void load_apps(void)
 		g_free(d);
 	}
 	g_hash_table_destroy(seen);
+}
+
+static void load_apps(void)
+{
+	char **dirs = datadirs();
+	const char *cd = getenv("XDG_CURRENT_DESKTOP");
+	char **desks = g_strsplit(cd ? cd : "", ":", -1);
+	langs = g_get_language_names();
+	char *meta = apps_meta(dirs, cd);
+	if (!read_apps_cache(meta)) {
+		scan_all(dirs, desks);
+		write_apps_cache(meta);
+	}
+	g_free(meta);
 	g_strfreev(desks);
 	g_strfreev(dirs);
 	load_state();
+}
+
+static void refresh_apps_cache(void)
+{
+	if (opt.dmenu || cacheage < 60)
+		return;
+	cacheage = -1;
+	pid_t pid = fork();
+	if (pid == 0) {
+		if (fork() == 0) {
+			if (nice(10) < 0)
+				_exit(1);
+			char **dirs = datadirs();
+			const char *cd = getenv("XDG_CURRENT_DESKTOP");
+			char **desks = g_strsplit(cd ? cd : "", ":", -1);
+			char *meta = apps_meta(dirs, cd);
+			nitems = 0;
+			items = NULL;
+			scan_all(dirs, desks);
+			write_apps_cache(meta);
+		}
+		_exit(0);
+	}
+	if (pid > 0)
+		waitpid(pid, NULL, 0);
 }
 
 static void load_stdin(void)
@@ -663,13 +908,98 @@ static void load_theme(const char *name, char **dirs, int depth)
 	g_strfreev(inherits);
 }
 
+static GHashTable *iconpaths;
+static GString *iconsig;
+static int themesloaded, iconsdirty;
+
+static char *icons_meta(void)
+{
+	char **dirs = datadirs();
+	GString *g = g_string_new("tiny-menu icons 1\x1f");
+	g_string_append_printf(g, "%s\x1f%s\x1f", cfg.icon_theme, g_get_home_dir());
+	for (int i = 0; dirs[i]; i++)
+		g_string_append_printf(g, "%s:", dirs[i]);
+	g_string_append_c(g, 0x1e);
+	g_strfreev(dirs);
+	return g_string_free(g, FALSE);
+}
+
 static void load_themes(void)
 {
+	if (themesloaded)
+		return;
+	themesloaded = 1;
 	char **dirs = datadirs();
 	load_theme(cfg.icon_theme, dirs, 0);
 	load_theme("hicolor", dirs, 0);
 	g_strfreev(dirs);
+	if (iconsig)
+		return;
+	iconsig = g_string_new(NULL);
+	for (int i = 0; i < nthemes; i++)
+		for (int r = 0; r < themes[i].nroots; r++) {
+			sig_dir(iconsig, themes[i].roots[r]);
+			for (int d = 0; d < themes[i].ndirs; d++) {
+				char *p = g_build_filename(themes[i].roots[r], themes[i].dirs[d].dir, NULL);
+				sig_dir(iconsig, p);
+				g_free(p);
+			}
+		}
+	sig_dir(iconsig, "/usr/share/pixmaps");
+}
+
+static void read_icons_cache(void)
+{
 	iconcache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	iconpaths = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	char *f = statefile("XDG_CACHE_HOME", ".cache", "icons");
+	char *data;
+	gsize len;
+	int ok = g_file_get_contents(f, &data, &len, NULL);
+	g_free(f);
+	if (!ok)
+		return;
+	char *meta = icons_meta();
+	size_t ml = strlen(meta);
+	char *z = memchr(data, 0, len);
+	if (z && len >= ml && !memcmp(data, meta, ml) && sig_valid(data + ml, z)) {
+		iconsig = g_string_new_len(data + ml, z - (data + ml));
+		char *end = data + len;
+		for (char *p = z + 1; p < end;) {
+			char *rs = memchr(p, 0x1e, end - p);
+			char *us = rs ? memchr(p, 0x1f, rs - p) : NULL;
+			if (!us)
+				break;
+			g_hash_table_insert(iconpaths, g_strndup(p, us - p), g_strndup(us + 1, rs - us - 1));
+			p = rs + 1;
+		}
+	}
+	g_free(meta);
+	g_free(data);
+}
+
+static void add_path(gpointer k, gpointer v, gpointer g)
+{
+	g_string_append_printf(g, "%s\x1f%s\x1e", (char *)k, (char *)v);
+}
+
+static void write_icons_cache(void)
+{
+	if (!iconsdirty || !iconsig)
+		return;
+	char *meta = icons_meta();
+	GString *g = g_string_new(meta);
+	g_free(meta);
+	g_string_append_len(g, iconsig->str, iconsig->len);
+	g_string_append_c(g, 0);
+	g_hash_table_foreach(iconpaths, add_path, g);
+	char *f = statefile("XDG_CACHE_HOME", ".cache", "icons");
+	char *dir = g_path_get_dirname(f);
+	g_mkdir_with_parents(dir, 0755);
+	g_file_set_contents(f, g->str, g->len, NULL);
+	g_free(dir);
+	g_free(f);
+	g_string_free(g, TRUE);
 }
 
 static int dirdist(const IDir *d, int size)
@@ -743,7 +1073,16 @@ static cairo_surface_t *icon(const char *name, int size)
 		g_free(key);
 		return s == noicon ? NULL : s;
 	}
-	char *f = icon_file(name, size);
+	char *f = g_strdup(g_hash_table_lookup(iconpaths, key));
+	if (!f) {
+		load_themes();
+		f = icon_file(name, size);
+		g_hash_table_insert(iconpaths, g_strdup(key), g_strdup(f ? f : ""));
+		iconsdirty = 1;
+	} else if (!*f) {
+		g_free(f);
+		f = NULL;
+	}
 	s = noicon;
 	if (f) {
 		cairo_surface_t *c = cairo_image_surface_create_from_png(f);
@@ -1156,12 +1495,7 @@ static void draw_row(cairo_t *cr, int r, double y)
 			draw_icon(cr, s, tx, y + (rh - isz) / 2.0, isz);
 		tx += isz + pad;
 	}
-	int starw = 0;
-	PangoLayout *star = NULL;
-	if (it->fav && !opt.dmenu) {
-		star = layout(cr, "★");
-		pango_layout_get_pixel_size(star, &starw, NULL);
-	}
+	int starw = it->fav && !opt.dmenu ? fh * 3 / 4 : 0;
 	PangoLayout *l = layout(cr, it->name);
 	pango_layout_set_ellipsize(l, PANGO_ELLIPSIZE_END);
 	if (it->nhl) {
@@ -1181,10 +1515,18 @@ static void draw_row(cairo_t *cr, int r, double y)
 	src(cr, tc, 1);
 	text_at(cr, l, tx, y, rh, x + w - tx - pad - (starw ? starw + pad : 0));
 	g_object_unref(l);
-	if (star) {
+	if (starw) {
+		double cx = x + w - pad - starw / 2.0, cy = y + rh / 2.0, ro = starw / 2.0, ri = ro * 0.42;
+		for (int k = 0; k < 10; k++) {
+			double a = -M_PI / 2 + k * M_PI / 5, r = k % 2 ? ri : ro;
+			if (k)
+				cairo_line_to(cr, cx + r * cos(a), cy + r * sin(a));
+			else
+				cairo_move_to(cr, cx + r * cos(a), cy + r * sin(a));
+		}
+		cairo_close_path(cr);
 		src(cr, mc, 1);
-		text_at(cr, star, x + w - pad - starw, y, rh, -1);
-		g_object_unref(star);
+		cairo_fill(cr);
 	}
 }
 
@@ -2042,8 +2384,14 @@ static void release(int button, double x, double y)
 
 static void wheel(int steps)
 {
-	if (opt.dmenu || (px >= 0 && px < sidex - pad))
+	if (opt.dmenu || (px >= 0 && px < sidex - pad)) {
 		scroll_to(top + steps * 3);
+		int idx;
+		if (hit(px, py, &idx) == HIT_ROW && idx != sel) {
+			sel = idx;
+			dirty = 1;
+		}
+	}
 	else if (!opt.dmenu)
 		step_cat(steps > 0 ? 1 : -1);
 }
@@ -2518,6 +2866,8 @@ static void loop(void)
 			wl_display_cancel_read(dpy);
 			break;
 		}
+		if (configured && !dirty)
+			refresh_apps_cache();
 		if (poll(fds, 3, -1) < 0) {
 			wl_display_cancel_read(dpy);
 			if (errno == EINTR)
@@ -2585,7 +2935,7 @@ int main(int argc, char **argv)
 	repfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
 	dwellfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
 	if (cfg.icons)
-		load_themes();
+		read_icons_cache();
 	if (viewporter) {
 		csurf = wl_compositor_create_surface(comp);
 		cview = wp_viewporter_get_viewport(viewporter, csurf);
@@ -2622,6 +2972,7 @@ int main(int argc, char **argv)
 	zwlr_layer_surface_v1_set_keyboard_interactivity(lsurf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
 	wl_surface_commit(surf);
 	loop();
+	write_icons_cache();
 	if (lsurf)
 		zwlr_layer_surface_v1_destroy(lsurf);
 	if (clsurf)
