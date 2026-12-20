@@ -1064,7 +1064,7 @@ static void relayout(void)
 			break;
 		lines--;
 	}
-	W = 2 * cfg.bw + pad + lw + pad + (opt.dmenu ? 0 : 1 + pad + sw);
+	W = 2 * cfg.bw + pad + lw + pad + (opt.dmenu ? 0 : 1 + pad + sw + pad);
 	if (availw && W > availw - 16)
 		W = availw - 16;
 	listx = cfg.bw + pad;
@@ -2400,6 +2400,7 @@ static void c_configure(void *d, struct zwlr_layer_surface_v1 *l, uint32_t seria
 {
 	(void)d;
 	zwlr_layer_surface_v1_ack_configure(l, serial);
+	int changed = (int)w != availw || (int)h != availh;
 	availw = w;
 	availh = h;
 	if (!cbuf) {
@@ -2417,7 +2418,7 @@ static void c_configure(void *d, struct zwlr_layer_surface_v1 *l, uint32_t seria
 		wl_surface_damage(csurf, 0, 0, w, h);
 	}
 	wl_surface_commit(csurf);
-	if (cconfigured && lsurf && configured)
+	if (changed && cconfigured && lsurf && configured)
 		apply_size();
 	cconfigured = 1;
 }
