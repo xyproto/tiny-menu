@@ -853,6 +853,7 @@ static void load_theme(const char *name, char **dirs, int depth) {
       continue;
     char *idx = g_build_filename(roots[i], "index.theme", NULL);
     GKeyFile *kf = g_key_file_new();
+    g_key_file_set_list_separator(kf, ',');
     if (g_key_file_load_from_file(kf, idx, G_KEY_FILE_NONE, NULL)) {
       inherits =
           g_key_file_get_string_list(kf, "Icon Theme", "Inherits", NULL, NULL);
@@ -912,7 +913,7 @@ static int themesloaded, iconsdirty;
 
 static char *icons_meta(void) {
   char **dirs = datadirs();
-  GString *g = g_string_new("tiny-menu icons 1\x1f");
+  GString *g = g_string_new("tiny-menu icons 2\x1f");
   g_string_append_printf(g, "%s\x1f%s\x1f", cfg.icon_theme, g_get_home_dir());
   for (int i = 0; dirs[i]; i++)
     g_string_append_printf(g, "%s:", dirs[i]);
