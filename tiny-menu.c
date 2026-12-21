@@ -165,7 +165,7 @@ static int configured, cconfigured, availw, availh, scale = 1, lowdpi = -1,
 static struct xkb_context *xctx;
 static struct xkb_keymap *xmap;
 static struct xkb_state *xst;
-static int reprate = 25, repdelay = 600, repfd = -1, dwellfd = -1;
+static int reprate = 25, repdelay = 600, repfd = -1, dwellfd = -1, leavefd = -1;
 static uint32_t repkey;
 
 static Item **items;
@@ -2197,8 +2197,9 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t s,
   (void)d;
   (void)k;
   (void)s;
-  (void)sf;
   (void)keys;
+  if (sf == surf)
+    arm(leavefd, 0, 0);
 }
 
 static void kb_leave(void *d, struct wl_keyboard *k, uint32_t s,
@@ -2206,9 +2207,10 @@ static void kb_leave(void *d, struct wl_keyboard *k, uint32_t s,
   (void)d;
   (void)k;
   (void)s;
-  (void)sf;
   repkey = 0;
   arm(repfd, 0, 0);
+  if (sf == surf)
+    arm(leavefd, 200, 0);
 }
 
 static void kb_key(void *d, struct wl_keyboard *k, uint32_t serial,
@@ -2911,10 +2913,11 @@ static void parse_args(int argc, char **argv) {
 }
 
 static void loop(void) {
-  struct pollfd fds[3] = {
+  struct pollfd fds[4] = {
       {wl_display_get_fd(dpy), POLLIN, 0},
       {repfd, POLLIN, 0},
       {dwellfd, POLLIN, 0},
+      {leavefd, POLLIN, 0},
   };
   while (!done) {
     render();
@@ -2926,7 +2929,7 @@ static void loop(void) {
     }
     if (configured && !dirty)
       refresh_apps_cache();
-    if (poll(fds, 3, -1) < 0) {
+    if (poll(fds, 4, -1) < 0) {
       wl_display_cancel_read(dpy);
       if (errno == EINTR)
         continue;
@@ -2951,6 +2954,8 @@ static void loop(void) {
       set_cat(dwellcat);
       dwellcat = -1;
     }
+    if (fds[3].revents & POLLIN && read(leavefd, &n, sizeof n) == sizeof n)
+      finish(1);
   }
 }
 
@@ -2993,6 +2998,7 @@ int main(int argc, char **argv) {
   xctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
   repfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
   dwellfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+  leavefd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
   if (cfg.icons)
     read_icons_cache();
   if (viewporter) {
