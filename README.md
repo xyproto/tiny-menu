@@ -2,5 +2,5 @@
 
 A simple menu, for Tiny Hat.
 
-* Version: 0.0.3
+* Version: 0.0.4
 * License: BSD-3
